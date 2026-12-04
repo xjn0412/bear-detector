@@ -25,11 +25,19 @@ Latency: one RTX5090 GPU7, batch1,100 warmups,3×300 CUDA-event iterations, no C
 
 PT accuracy uses batch8; TRT is fixed batch1, so AP differences include backend and batch-dependent numerics. Each acceptance gate permits at most0.1 AP-point loss. GFLOPs use the documented arithmetic scope,2 FLOPs/MAC, and do not predict latency. [Full results and reproduction](docs/benchmarks/DEPLOYMENT5090.md) · [FLOPs scope](docs/benchmarks/COMPLEXITY.md).
 
-### Experimental S with pyramid attention
+### Experimental BEAR-S with UltraViT blocks
 
-[BEAR-S pyramid attention](configs/S-pyramid.yml) builds on the released v1 S. At 640 pixels, the P3 branch pools the fused 80×80 map to 20×20 before applying single-head attention. The P4 branch attends over all 40×40 positions using 64 of the 256 channels. Both add a learned update before the neck. C5 uses the two existing v1 attention blocks. The stage-specific design draws on [Samsung’s UltraViT paper](https://arxiv.org/abs/2607.23373).
+[S-pyramid](configs/S-pyramid.yml) puts Samsung’s published attention blocks inside the BEAR v1 S backbone. At 640×640, the stages run in sequence and feed the original feature pyramid and six-layer decoder.
 
-The full model has 73.779M parameters and the deployed forward uses 202.055 GFLOPs at 640. New output projections start at zero so fine-tuning can begin from the released S predictions. COCO AP and RTX 5090 timing for the fine-tuned variant are pending.
+| BEAR stage | Map | Attention blocks |
+|---|---|---|
+| C3 | 80×80×192 | One sparse block uses learned 1×1 stride-4 Q/K/V projections. Q and K have 16 channels and V has 48. Single-head attention runs on the 20×20 grid, then nearest-neighbor upsampling restores 80×80 before the output projection. |
+| C4 | 40×40×384 | One single-head block attends over all 1,600 positions using 96 channels, with 16-channel Q and K. The other 288 channels rejoin the attended values before a full-width 1×1 projection. |
+| C5 | 20×20×768 | Two full-width, single-head blocks use 768-channel Q/K/V over 400 positions. They replace v1’s projected six-head context stack. |
+
+Each block adds the spatial mixer and then the channel MLP as separate pre-normalized residual branches. We use channel LayerNorm, a 2× GELU MLP, and BEAR-specific widths and repeat counts. For C3, Fig. 1b labels the projection stride 4 but annotates the sequence length as N/4. This implementation follows the convolution label, which produces N/16 locations on a 2D map. [UltraViT paper, §3 and Fig. 1](https://arxiv.org/html/2607.23373v1)
+
+The repository profiler measures 211.430 GFLOPs at 640 and 80.506M full-model parameters. The initialization command transfers the released S weights for the shared layers and initializes the four replacement/additional blocks afresh. COCO AP and GPU latency/throughput for this variant are unmeasured.
 
 ```bash
 python tools/init_s_pyramid.py bear-s-coco-mixed.pt bear-s-pyramid-init.pt

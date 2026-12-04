@@ -13,13 +13,19 @@ def main():
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
     torch.manual_seed(42)
-    model = config(ROOT / "configs/S-pyramid.yml").model
     source, _ = weights(args.baseline)
-    missing, unexpected = model.load_state_dict(source, strict=False)
+    original = config(ROOT / "configs/S.yml").model
+    original.load_state_dict(source, strict=True)
+    del original
+    model = config(ROOT / "configs/S-pyramid.yml").model
+    # C5 now has single-head blocks at the native width. Its old projection,
+    # multi-head/SwiGLU blocks and residual scale belong to the released model.
+    shared = {k: v for k, v in source.items() if not k.startswith("backbone.context.")}
+    missing, unexpected = model.load_state_dict(shared, strict=False)
     fresh = {key for key in model.state_dict()
-             if key.startswith(("backbone.p3_attention.", "backbone.p4_attention."))}
+             if key.startswith(("backbone.c3_block.", "backbone.c4_block.", "backbone.context."))}
     if set(missing) != fresh or unexpected:
-        raise ValueError(f"Expected a BEAR v1 S checkpoint. Missing {missing}, unexpected {unexpected}")
+        raise ValueError(f"Unexpected transfer mismatch: missing {missing}, unexpected {unexpected}")
     with args.output.open("xb") as stream:
         torch.save({"model": model.state_dict(), "last_epoch": -1}, stream)
 

@@ -52,7 +52,7 @@ def main():
     components['pyramid_projections'] = sum(p.numel() for p in backbone.projections.parameters())
     components['detail'] = sum(p.numel() for p in backbone.detail.parameters()) + backbone.detail_scale.numel()
     if backbone.pyramid_attention:
-        for name in ("p3_attention", "p4_attention"):
+        for name in ("c3_block", "c4_block"):
             components[name] = sum(p.numel() for p in getattr(backbone, name).parameters())
     state = model.state_dict()
     state_elements = Counter()

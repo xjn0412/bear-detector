@@ -5,6 +5,7 @@ from torch import nn
 from torch.nn import functional as F
 import timm
 from timm.layers import DropPath
+from ultravit_blocks import ChannelPartitionedMixer, FullAttentionMixer, SparseMixer, UltraViTBlock
 from engine.core import register
 from engine.backbone.hgnetv2 import HGNetv2
 
@@ -67,33 +68,6 @@ class DeepestContext(nn.Module):
     def forward(self,x):return x+self.scale.view(1,-1,1,1)*self.up(self.blocks(self.down(x)))
 
 
-class PyramidAttentionUpdate(nn.Module):
-    """Single-head global context over a pooled grid or a subset of channels."""
-
-    def __init__(self, width, input_channels, attention_channels, pool_stride=1):
-        super().__init__()
-        self.input_channels = input_channels
-        self.pool_stride = pool_stride
-        self.norm = nn.LayerNorm(input_channels)
-        self.qkv = nn.Linear(input_channels, 3 * attention_channels)
-        self.output = nn.Linear(attention_channels, width, bias=False)
-        # The released S checkpoint is exactly recoverable before fine-tuning.
-        nn.init.zeros_(self.output.weight)
-
-    def forward(self, feature):
-        source = feature[:, :self.input_channels]
-        if self.pool_stride > 1:
-            source = F.avg_pool2d(source, self.pool_stride, stride=self.pool_stride)
-        batch, _, height, width = source.shape
-        tokens = source.flatten(2).transpose(1, 2)
-        q, k, v = self.qkv(self.norm(tokens)).unsqueeze(1).chunk(3, dim=-1)
-        context = F.scaled_dot_product_attention(q, k, v).squeeze(1)
-        update = self.output(context).transpose(1, 2).reshape(batch, -1, height, width)
-        if self.pool_stride > 1:
-            update = F.interpolate(update, size=feature.shape[-2:], mode="nearest")
-        return feature + update.to(feature.dtype)
-
-
 @register()
 class DeepStageHybrid(nn.Module):
     def __init__(self,variant='convnext_small',weights_path='',hidden_dim=256,
@@ -114,7 +88,18 @@ class DeepStageHybrid(nn.Module):
                 freeze_at=-1,freeze_norm=False)
             channels=[128,512,1024,2048]
         else:raise ValueError(variant)
-        self.context=DeepestContext(channels[-1],attention_dim,attention_layers)
+        self.pyramid_attention = pyramid_attention
+        if pyramid_attention:
+            if variant != "convnext_small":
+                raise ValueError("The UltraViT configuration is defined for ConvNeXt-S")
+            _, c3, c4, c5 = channels
+            self.c3_block = UltraViTBlock(c3, SparseMixer(c3))
+            self.c4_block = UltraViTBlock(c4, ChannelPartitionedMixer(c4))
+            self.context = nn.Sequential(*[
+                UltraViTBlock(c5, FullAttentionMixer(c5)) for _ in range(attention_layers)
+            ])
+        else:
+            self.context=DeepestContext(channels[-1],attention_dim,attention_layers)
         self.projections=nn.ModuleList([conv_norm(c,hidden_dim) for c in channels[1:]])
         self.projections[-1]=FP32Projection(*self.projections[-1])
         # P2 detail contributes to P3 through cheap convolutions. No P2 attention
@@ -123,22 +108,21 @@ class DeepStageHybrid(nn.Module):
             conv_norm(detail_channels,detail_channels,3,2,detail_channels),
             conv_norm(detail_channels,hidden_dim))
         self.detail_scale=nn.Parameter(torch.tensor(.1))
-        self.pyramid_attention = pyramid_attention
-        if pyramid_attention:
-            narrow = hidden_dim // 4
-            self.p3_attention = PyramidAttentionUpdate(hidden_dim, hidden_dim, narrow, pool_stride=4)
-            self.p4_attention = PyramidAttentionUpdate(hidden_dim, narrow, narrow)
 
     def forward(self,x):
         if x.shape[-2:]!=(640,640):raise ValueError('Exact640x640 input required')
-        if self.variant.startswith('convnext_'):
+        if self.pyramid_attention:
+            stages = self.body.stages
+            c2 = stages[0](self.body.stem(x))
+            c3 = self.c3_block(stages[1](c2))
+            c4 = self.c4_block(stages[2](c3))
+            c5 = self.body.norm_pre(stages[3](c4))
+            features = (c2, c3, c4, c5)
+        elif self.variant.startswith('convnext_'):
             features=self.body.forward_intermediates(x,indices=[0,1,2,3],norm=True,
                 output_fmt='NCHW',intermediates_only=True)
         else:features=self.body(x)
         c2,c3,c4,c5=features;c5=self.context(c5)
         p3,p4,p5=[proj(f) for proj,f in zip(self.projections,[c3,c4,c5])]
         p3=p3+self.detail_scale*self.detail(c2)
-        if self.pyramid_attention:
-            p3 = self.p3_attention(p3)
-            p4 = self.p4_attention(p4)
         return p3,p4,p5
