@@ -1,0 +1,5 @@
+__include__: [S.yml]
+output_dir: ./runs/coco640_S_pyramid
+
+DeepStageHybrid:
+  pyramid_attention: true

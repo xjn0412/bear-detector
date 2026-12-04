@@ -25,6 +25,17 @@
 
 PT精度验证batch8，TRT固定batch1；因此AP差异同时包含后端及batch数值影响。两项门限均为最多下降0.1 AP点。FLOPs沿用明确范围的算术计数，1 MAC=2 FLOPs，不等同延迟。[完整结果与复现](docs/benchmarks/DEPLOYMENT5090.zh-CN.md) · [FLOPs口径](docs/benchmarks/COMPLEXITY.zh-CN.md)。
 
+### 实验版 S 多尺度注意力
+
+[BEAR-S 多尺度注意力配置](configs/S-pyramid.yml) 基于已发布的 v1 S。在 640 输入下，P3 分支先把融合后的 80×80 特征池化至 20×20，再做单头注意力。P4 分支取 256 个通道中的 64 个，在全部 40×40 个位置上做注意力。两个分支均在进入 neck 前以残差方式加入特征。C5 沿用 v1 的两个注意力块。分阶段使用不同注意力的思路来自[三星 UltraViT 论文](https://arxiv.org/abs/2607.23373)。
+
+完整模型有 73.779M 参数，640 输入下部署模型为 202.055 GFLOPs。新增输出投影初始化为零，可从已发布 S 权重的预测结果开始微调。微调后的 COCO AP 和 RTX 5090 推理速度待测。
+
+```bash
+python tools/init_s_pyramid.py bear-s-coco-mixed.pt bear-s-pyramid-init.pt
+python tools/predict.py --config configs/S-pyramid.yml --checkpoint bear-s-pyramid-init.pt --image assets/bear-detected.jpg --output predictions.json --device cpu
+```
+
 ## 微调
 
 使用[微调指南](docs/guides/FINETUNE.zh-CN.md)或[Docker快速开始](docs/getting-started/DOCKER.zh-CN.md)，将Bear预训练权重适配到自己的数据集。

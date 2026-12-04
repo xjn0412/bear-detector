@@ -25,6 +25,17 @@ Latency: one RTX5090 GPU7, batch1,100 warmups,3×300 CUDA-event iterations, no C
 
 PT accuracy uses batch8; TRT is fixed batch1, so AP differences include backend and batch-dependent numerics. Each acceptance gate permits at most0.1 AP-point loss. GFLOPs use the documented arithmetic scope,2 FLOPs/MAC, and do not predict latency. [Full results and reproduction](docs/benchmarks/DEPLOYMENT5090.md) · [FLOPs scope](docs/benchmarks/COMPLEXITY.md).
 
+### Experimental S with pyramid attention
+
+[BEAR-S pyramid attention](configs/S-pyramid.yml) builds on the released v1 S. At 640 pixels, the P3 branch pools the fused 80×80 map to 20×20 before applying single-head attention. The P4 branch attends over all 40×40 positions using 64 of the 256 channels. Both add a learned update before the neck. C5 uses the two existing v1 attention blocks. The stage-specific design draws on [Samsung’s UltraViT paper](https://arxiv.org/abs/2607.23373).
+
+The full model has 73.779M parameters and the deployed forward uses 202.055 GFLOPs at 640. New output projections start at zero so fine-tuning can begin from the released S predictions. COCO AP and RTX 5090 timing for the fine-tuned variant are pending.
+
+```bash
+python tools/init_s_pyramid.py bear-s-coco-mixed.pt bear-s-pyramid-init.pt
+python tools/predict.py --config configs/S-pyramid.yml --checkpoint bear-s-pyramid-init.pt --image assets/bear-detected.jpg --output predictions.json --device cpu
+```
+
 ## Fine-tuning
 
 Adapt pretrained Bear weights to your dataset with the [fine-tuning guide](docs/guides/FINETUNE.md) or [Docker quick start](docs/getting-started/DOCKER.md).
