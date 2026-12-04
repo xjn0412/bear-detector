@@ -1,4 +1,4 @@
-"""Convolutional pyramid with self-attention ONLY at stride32 (400 tokens)."""
+"""Convolutional pyramids for BEAR, including optional stage-output mixers."""
 from pathlib import Path
 import torch
 from torch import nn
@@ -70,7 +70,8 @@ class DeepestContext(nn.Module):
 @register()
 class DeepStageHybrid(nn.Module):
     def __init__(self,variant='convnext_small',weights_path='',hidden_dim=256,
-                 attention_dim=384,attention_layers=2,detail_channels=64):
+                 attention_dim=384,attention_layers=2,detail_channels=64,
+                 post_stage_repeats=None):
         super().__init__()
         self.variant=variant
         if variant.startswith('convnext_'):
@@ -86,7 +87,21 @@ class DeepStageHybrid(nn.Module):
                 freeze_at=-1,freeze_norm=False)
             channels=[128,512,1024,2048]
         else:raise ValueError(variant)
-        self.context=DeepestContext(channels[-1],attention_dim,attention_layers)
+        self.post_stage = None
+        if post_stage_repeats is not None:
+            from ultravit_blocks import (ChannelPartitionedMixer, ConvMixer, FullAttentionMixer,
+                                         SparseMixer, mixer_stage)
+            if variant != "convnext_small" or len(post_stage_repeats) != 4:
+                raise ValueError("Specify four post-stage repeat counts for ConvNeXt-S")
+            if any(type(n) is not int or n < 0 for n in post_stage_repeats):
+                raise ValueError("Post-stage repeat counts must be nonnegative integers")
+            sequences = [(ConvMixer,), (ConvMixer, SparseMixer), (ChannelPartitionedMixer,), (FullAttentionMixer,)]
+            self.post_stage = nn.ModuleList(
+                mixer_stage(c, n, mixers) for c, n, mixers in zip(channels, post_stage_repeats, sequences)
+            )
+        # In the stage-augmented variant the full-width C5 block supplies context.
+        self.context = (DeepestContext(channels[-1], attention_dim, attention_layers)
+                        if self.post_stage is None else nn.Identity())
         self.projections=nn.ModuleList([conv_norm(c,hidden_dim) for c in channels[1:]])
         self.projections[-1]=FP32Projection(*self.projections[-1])
         # P2 detail contributes to P3 through cheap convolutions. No P2 attention
@@ -98,7 +113,14 @@ class DeepStageHybrid(nn.Module):
 
     def forward(self,x):
         if x.shape[-2:]!=(640,640):raise ValueError('Exact640x640 input required')
-        if self.variant.startswith('convnext_'):
+        if self.post_stage is not None:
+            x = self.body.stem(x)
+            features = []
+            for stage, blocks in zip(self.body.stages, self.post_stage):
+                x = blocks(stage(x))
+                features.append(x)
+            features[-1] = self.body.norm_pre(features[-1])
+        elif self.variant.startswith('convnext_'):
             features=self.body.forward_intermediates(x,indices=[0,1,2,3],norm=True,
                 output_fmt='NCHW',intermediates_only=True)
         else:features=self.body(x)

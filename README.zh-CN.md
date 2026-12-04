@@ -25,6 +25,26 @@
 
 PT精度验证batch8，TRT固定batch1；因此AP差异同时包含后端及batch数值影响。两项门限均为最多下降0.1 AP点。FLOPs沿用明确范围的算术计数，1 MAC=2 FLOPs，不等同延迟。[完整结果与复现](docs/benchmarks/DEPLOYMENT5090.zh-CN.md) · [FLOPs口径](docs/benchmarks/COMPLEXITY.zh-CN.md)。
 
+### BEAR-S：在每个 ConvNeXt 阶段之后添加 UltraViT 模块
+
+[S-pyramid](configs/S-pyramid.yml) 使用已发布的 DINOv3 ConvNeXt-S，包括 stem、下采样和四个阶段的 3/3/27/3 个 ConvNeXt 块。各阶段先执行原有卷积块，再执行表中的新增模块。增强后的特征同时进入下一 ConvNeXt 阶段和原有的 BEAR 特征分支。C5 用一个全宽单头注意力块替换原来的降维六头上下文模块，C2 细节分支、neck 和六层 decoder 均沿用原设计。
+
+| ConvNeXt 输出（640 输入） | 新增单元 | 重复数 |
+|---|---|---:|
+| C2 · 160×160×96 | 1×1 → 5×5 深度卷积 → 1×1 的局部混合块，不使用注意力 | 2 |
+| C3 · 80×80×192 | 一个局部混合块，接一个独立的单头稀疏注意力块 | 3 对 |
+| C4 · 40×40×384 | 96 通道参加单头注意力，结果与 288 个旁路通道拼接后投影 | 5 |
+| C5 · 20×20×768 | 全宽单头注意力，Q/K/V 均为 768 维 | 1 |
+
+C3 使用图 1c 括号中的成对结构。每个块各自包含预归一化的空间混合和通道 MLP 两个残差分支。稀疏块用步长 4 的 1×1 卷积生成 Q/K/V（16/16/48 维），在 20×20 网格上做注意力，再用最近邻上采样回到 80×80 后投影。图 1b 同时标注步长 4 和 N/4 个位置，此处采用步长标注，对应二维位置数 N/16。重复数采用 2/3/5/1，约为论文 4/7/10/2 的一半，80×80 的 C3 向下取整为三对；新增块使用通道 LayerNorm 和 2 倍宽度的 GELU MLP。[三星 UltraViT 论文第 3 节与图 1](https://arxiv.org/html/2607.23373v1)
+
+初始化工具检查已发布权重，迁移 ConvNeXt-S、各尺度投影、C2 细节分支、neck 和 decoder，排除原 C5 上下文参数。新增残差分支的末端投影置零；移除旧 C5 模块后，初始预测会改变。640 输入下完整模型为 **237.714 GFLOPs、79.938M 参数**，原 S 为 201.215 GFLOPs、73.683M 参数。微调后的 COCO AP 和 GPU 速度待测。
+
+```bash
+python tools/init_s_pyramid.py bear-s-coco-mixed.pt bear-s-pyramid-init.pt
+python tools/predict.py --config configs/S-pyramid.yml --checkpoint bear-s-pyramid-init.pt --image assets/bear-detected.jpg --output predictions.json --device cpu
+```
+
 ## 微调
 
 使用[微调指南](docs/guides/FINETUNE.zh-CN.md)或[Docker快速开始](docs/getting-started/DOCKER.zh-CN.md)，将Bear预训练权重适配到自己的数据集。

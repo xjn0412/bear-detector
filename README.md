@@ -25,6 +25,26 @@ Latency: one RTX5090 GPU7, batch1,100 warmups,3×300 CUDA-event iterations, no C
 
 PT accuracy uses batch8; TRT is fixed batch1, so AP differences include backend and batch-dependent numerics. Each acceptance gate permits at most0.1 AP-point loss. GFLOPs use the documented arithmetic scope,2 FLOPs/MAC, and do not predict latency. [Full results and reproduction](docs/benchmarks/DEPLOYMENT5090.md) · [FLOPs scope](docs/benchmarks/COMPLEXITY.md).
 
+### BEAR-S with UltraViT blocks after ConvNeXt stages
+
+[S-pyramid](configs/S-pyramid.yml) uses the released DINOv3 ConvNeXt-S stem, downsampling layers and all 3/3/27/3 ConvNeXt blocks. Each stage runs first. Its output passes through the additional blocks below, and the refined tensor feeds both the next ConvNeXt stage and the original BEAR feature path. At C5 a full-width single-head block replaces the released model’s projected six-head context stack. The C2 detail bridge, neck, and six-layer decoder use the released architecture.
+
+| ConvNeXt output at 640 | Added unit | Repeats |
+|---|---|---:|
+| C2 · 160×160×96 | Local 1×1 → depthwise 5×5 → 1×1 mixer block, without attention | 2 |
+| C3 · 80×80×192 | Local mixer block, then a separate sparse single-head block | 3 pairs |
+| C4 · 40×40×384 | Single-head attention over 96 channels, concatenated with the 288 bypass channels before full-width projection | 5 |
+| C5 · 20×20×768 | Single-head attention with full-width Q/K/V | 1 |
+
+C3 uses the pair bracketed in Figure 1c. Each block has its own pre-normalized mixer and channel-MLP residuals. The sparse block makes strided pointwise Q/K/V projections with channel counts 16/16/48, attends across 20×20 locations, then uses nearest-neighbor upsampling and a pointwise projection at 80×80. Figure 1b labels the projection stride 4 and the token count N/4. We follow the stride label, giving N/16 spatial locations. The 2/3/5/1 repeats roughly halve the paper’s 4/7/10/2, rounding C3 down to three complete pairs at 80×80, and each addition uses channel LayerNorm and a 2× GELU MLP. [Samsung UltraViT, §3 and Figure 1](https://arxiv.org/html/2607.23373v1)
+
+The initialization tool verifies the released S checkpoint and transfers its ConvNeXt-S, projections, C2 detail bridge, neck and decoder. It discards the retired C5 context weights and initializes the final projections of each new residual path to zero. Removing the old context changes the initial predictions. At 640×640 the full variant measures **237.714 GFLOPs and 79.938M parameters**. The released S measures 201.215 GFLOPs and 73.683M parameters. Fine-tuned COCO AP and GPU latency/throughput are pending.
+
+```bash
+python tools/init_s_pyramid.py bear-s-coco-mixed.pt bear-s-pyramid-init.pt
+python tools/predict.py --config configs/S-pyramid.yml --checkpoint bear-s-pyramid-init.pt --image assets/bear-detected.jpg --output predictions.json --device cpu
+```
+
 ## Fine-tuning
 
 Adapt pretrained Bear weights to your dataset with the [fine-tuning guide](docs/guides/FINETUNE.md) or [Docker quick start](docs/getting-started/DOCKER.md).

@@ -31,6 +31,7 @@ def main():
   raise ValueError('Train/validation images overlap')
  import yaml,torch
  d=config(a.config).yaml_cfg;d=copy.deepcopy(d)
+ d.pop("__include__",None)  # The prepared run stores the fully resolved config.
  d.update(num_classes=len(schema),remap_mscoco_category=False,output_dir=str(out/'training'),epoches=a.epochs,device='cuda')
  for n,images in [('train',a.train_images),('val',a.val_images)]:
   loader=d[n+'_dataloader'];loader['total_batch_size']=a.batch

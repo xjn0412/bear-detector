@@ -1,0 +1,5 @@
+__include__: [S.yml]
+output_dir: ./runs/coco640_S_pyramid
+
+DeepStageHybrid:
+  post_stage_repeats: [2, 3, 5, 1]
