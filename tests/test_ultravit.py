@@ -1,13 +1,13 @@
-"""Numerical checks for the three spatial mixers and the two residual paths."""
+"""Numerical and stage-order checks for the UltraViT backbone."""
 from pathlib import Path
 import sys
 import unittest
 
 import torch
-from torch.nn import functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from ultravit_blocks import ChannelPartitionedMixer, FullAttentionMixer, SparseMixer, UltraViTBlock
+from ultravit_blocks import (ChannelPartitionedMixer, ConvMixer, FullAttentionMixer,
+                             SparseMixer, UltraViTBlock, mixer_stage)
 
 
 def reference_attention(q, k, v):
@@ -17,11 +17,41 @@ def reference_attention(q, k, v):
 
 
 class Mixers(unittest.TestCase):
+    def test_hybrid_stage_repeats_the_pair(self):
+        stage = mixer_stage(32, 3, (ConvMixer, SparseMixer))
+        self.assertEqual([type(block.mixer) for block in stage], [ConvMixer, SparseMixer] * 3)
+        self.assertEqual(len({id(block.mlp) for block in stage}), 6)
+        local = stage[0].mixer
+        self.assertEqual(local[1].kernel_size, (5, 5))
+        self.assertEqual(local[1].groups, 32)
+        x = torch.randn(1, 32, 12, 20)
+        actual = stage(x)
+        self.assertEqual(actual.shape, x.shape)
+        actual.square().mean().backward()
+        self.assertTrue(all(p.grad is not None for p in stage.parameters()))
+
+    def test_detector_stage_layout(self):
+        root = Path(__file__).resolve().parents[1]
+        sys.path.insert(0, str(root / "tools"))
+        from common import config
+        backbone = config(root / "configs/S-pyramid.yml").model.backbone.eval()
+        self.assertEqual([[type(b.mixer) for b in stage] for stage in backbone.stages], [
+            [ConvMixer] * 4, [ConvMixer, SparseMixer] * 7,
+            [ChannelPartitionedMixer] * 10, [FullAttentionMixer] * 2,
+        ])
+        shapes = []
+        for stage in backbone.stages:
+            stage.register_forward_hook(lambda _, args, out: shapes.append(tuple(out.shape[1:])))
+        with torch.inference_mode():
+            outputs = backbone(torch.zeros(1, 3, 640, 640))
+        self.assertEqual(shapes, [(96, 160, 160), (256, 80, 80), (384, 40, 40), (768, 20, 20)])
+        self.assertEqual([tuple(x.shape[1:]) for x in outputs], [(256, 80, 80), (256, 40, 40), (256, 20, 20)])
+
     def test_sparse(self):
-        x = torch.randn(2, 192, 12, 20)
-        m = SparseMixer(192)
-        q, k, v = m.qkv(x).split((16, 16, 48), dim=1)
-        self.assertEqual(q.shape, (2, 16, 3, 5))
+        x = torch.randn(2, 256, 80, 80)
+        m = SparseMixer(256)
+        q, k, v = m.qkv(x).split((16, 16, 64), dim=1)
+        self.assertEqual(q.shape, (2, 16, 20, 20))
         coarse = reference_attention(q, k, v)
         expected = m.project(coarse.repeat_interleave(4, 2).repeat_interleave(4, 3))
         torch.testing.assert_close(m(x), expected)

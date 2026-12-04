@@ -1,11 +1,10 @@
-"""Convolutional feature pyramid and attention modules for BEAR."""
+"""Convolutional pyramid with self-attention ONLY at stride32 (400 tokens)."""
 from pathlib import Path
 import torch
 from torch import nn
 from torch.nn import functional as F
 import timm
 from timm.layers import DropPath
-from ultravit_blocks import ChannelPartitionedMixer, FullAttentionMixer, SparseMixer, UltraViTBlock
 from engine.core import register
 from engine.backbone.hgnetv2 import HGNetv2
 
@@ -71,8 +70,7 @@ class DeepestContext(nn.Module):
 @register()
 class DeepStageHybrid(nn.Module):
     def __init__(self,variant='convnext_small',weights_path='',hidden_dim=256,
-                 attention_dim=384,attention_layers=2,detail_channels=64,
-                 pyramid_attention=False):
+                 attention_dim=384,attention_layers=2,detail_channels=64):
         super().__init__()
         self.variant=variant
         if variant.startswith('convnext_'):
@@ -88,18 +86,7 @@ class DeepStageHybrid(nn.Module):
                 freeze_at=-1,freeze_norm=False)
             channels=[128,512,1024,2048]
         else:raise ValueError(variant)
-        self.pyramid_attention = pyramid_attention
-        if pyramid_attention:
-            if variant != "convnext_small":
-                raise ValueError("The UltraViT configuration is defined for ConvNeXt-S")
-            _, c3, c4, c5 = channels
-            self.c3_block = UltraViTBlock(c3, SparseMixer(c3))
-            self.c4_block = UltraViTBlock(c4, ChannelPartitionedMixer(c4))
-            self.context = nn.Sequential(*[
-                UltraViTBlock(c5, FullAttentionMixer(c5)) for _ in range(attention_layers)
-            ])
-        else:
-            self.context=DeepestContext(channels[-1],attention_dim,attention_layers)
+        self.context=DeepestContext(channels[-1],attention_dim,attention_layers)
         self.projections=nn.ModuleList([conv_norm(c,hidden_dim) for c in channels[1:]])
         self.projections[-1]=FP32Projection(*self.projections[-1])
         # P2 detail contributes to P3 through cheap convolutions. No P2 attention
@@ -111,14 +98,7 @@ class DeepStageHybrid(nn.Module):
 
     def forward(self,x):
         if x.shape[-2:]!=(640,640):raise ValueError('Exact640x640 input required')
-        if self.pyramid_attention:
-            stages = self.body.stages
-            c2 = stages[0](self.body.stem(x))
-            c3 = self.c3_block(stages[1](c2))
-            c4 = self.c4_block(stages[2](c3))
-            c5 = self.body.norm_pre(stages[3](c4))
-            features = (c2, c3, c4, c5)
-        elif self.variant.startswith('convnext_'):
+        if self.variant.startswith('convnext_'):
             features=self.body.forward_intermediates(x,indices=[0,1,2,3],norm=True,
                 output_fmt='NCHW',intermediates_only=True)
         else:features=self.body(x)
@@ -126,3 +106,41 @@ class DeepStageHybrid(nn.Module):
         p3,p4,p5=[proj(f) for proj,f in zip(self.projections,[c3,c4,c5])]
         p3=p3+self.detail_scale*self.detail(c2)
         return p3,p4,p5
+
+
+@register()
+class ScaledUltraViT(nn.Module):
+    """Half-width UltraViT backbone coupled to the BEAR v1 detector."""
+    variant = "ultravit_half"
+
+    def __init__(self, widths=(96, 256, 384, 768), repeats=(4, 7, 10, 2), hidden_dim=256):
+        super().__init__()
+        from ultravit_blocks import (ChannelPartitionedMixer, ConvMixer, FullAttentionMixer,
+                                     SparseMixer, StageDownsample, mixer_stage)
+        if len(widths) != 4 or len(repeats) != 4 or min(repeats) < 1:
+            raise ValueError("Specify four stage widths and four positive repeat counts")
+        if any(c < 4 or c % 4 for c in widths):
+            raise ValueError("Stage widths must be positive multiples of four")
+        c1, c2, c3, c4 = widths
+        self.stem = nn.Sequential(nn.Conv2d(3, c1, 4, stride=4), nn.GroupNorm(1, c1))
+        stage_mixers = [(ConvMixer,), (ConvMixer, SparseMixer), (ChannelPartitionedMixer,), (FullAttentionMixer,)]
+        self.stages = nn.ModuleList(
+            mixer_stage(c, n, mixers) for c, n, mixers in zip(widths, repeats, stage_mixers)
+        )
+        self.downsample = nn.ModuleList(StageDownsample(cin, cout)
+                                        for cin, cout in zip(widths[:-1], widths[1:]))
+        self.projections = nn.ModuleList(conv_norm(c, hidden_dim) for c in widths[1:])
+        self.projections[-1] = FP32Projection(*self.projections[-1])
+        self.detail = nn.Sequential(conv_norm(c1, 64), conv_norm(64, 64, 3, 2, 64),
+                                    conv_norm(64, hidden_dim))
+        self.detail_scale = nn.Parameter(torch.tensor(.1))
+
+    def forward(self, image):
+        if image.shape[-2:] != (640, 640):
+            raise ValueError("BEAR v1 S requires a 640x640 input")
+        c2 = self.stages[0](self.stem(image))
+        c3 = self.stages[1](self.downsample[0](c2))
+        c4 = self.stages[2](self.downsample[1](c3))
+        c5 = self.stages[3](self.downsample[2](c4))
+        p3, p4, p5 = [proj(x) for proj, x in zip(self.projections, (c3, c4, c5))]
+        return p3 + self.detail_scale * self.detail(c2), p4, p5

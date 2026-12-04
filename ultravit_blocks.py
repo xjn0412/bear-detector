@@ -12,6 +12,16 @@ def single_head(query, key, value):
     return mixed.squeeze(1).transpose(1, 2).reshape(batch, channels, height, width)
 
 
+class ConvMixer(nn.Sequential):
+    """Local spatial mixer, Eqs. 3 and 4."""
+    def __init__(self, channels):
+        super().__init__(
+            nn.Conv2d(channels, channels, 1),
+            nn.Conv2d(channels, channels, 5, padding=2, groups=channels),
+            nn.Conv2d(channels, channels, 1),
+        )
+
+
 class SparseMixer(nn.Module):
     def __init__(self, channels):
         super().__init__()
@@ -66,3 +76,23 @@ class UltraViTBlock(nn.Module):
     def forward(self, x):
         y = x + self.mixer(self.norm1(x))
         return y + self.mlp(self.norm2(y))
+
+
+def mixer_stage(channels, repeats, mixer_types):
+    """Repeat the entire bracketed mixer sequence from UltraViT Fig. 1c."""
+    return nn.Sequential(*[
+        UltraViTBlock(channels, mixer_type(channels))
+        for _ in range(repeats) for mixer_type in mixer_types
+    ])
+
+
+class StageDownsample(nn.Sequential):
+    """Pointwise, stride-2 depthwise, pointwise, then squeeze-and-excitation."""
+    def __init__(self, in_channels, out_channels):
+        from timm.layers import SqueezeExcite
+        super().__init__(
+            nn.Conv2d(in_channels, in_channels, 1),
+            nn.Conv2d(in_channels, in_channels, 3, stride=2, padding=1, groups=in_channels),
+            nn.Conv2d(in_channels, out_channels, 1),
+            SqueezeExcite(out_channels, rd_ratio=0.25),
+        )

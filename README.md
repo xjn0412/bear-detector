@@ -25,19 +25,20 @@ Latency: one RTX5090 GPU7, batch1,100 warmups,3×300 CUDA-event iterations, no C
 
 PT accuracy uses batch8; TRT is fixed batch1, so AP differences include backend and batch-dependent numerics. Each acceptance gate permits at most0.1 AP-point loss. GFLOPs use the documented arithmetic scope,2 FLOPs/MAC, and do not predict latency. [Full results and reproduction](docs/benchmarks/DEPLOYMENT5090.md) · [FLOPs scope](docs/benchmarks/COMPLEXITY.md).
 
-### Experimental BEAR-S with UltraViT blocks
+### Experimental BEAR-S with a half-width UltraViT backbone
 
-[S-pyramid](configs/S-pyramid.yml) puts Samsung’s published attention blocks inside the BEAR v1 S backbone. At 640×640, the stages run in sequence and feed the original feature pyramid and six-layer decoder.
+[S-pyramid](configs/S-pyramid.yml) uses the four mixer sequences in Samsung’s Figure 1c. Each stage has half the paper’s channel width. BEAR places those stages at strides 4/8/16/32, retains its stride-4 detail bridge, and feeds three 256-channel maps to its v1 neck and six-layer decoder. [Paper, Figure 1 and §3](https://arxiv.org/html/2607.23373v1)
 
-| BEAR stage | Map | Attention blocks |
-|---|---|---|
-| C3 | 80×80×192 | One sparse block uses learned 1×1 stride-4 Q/K/V projections. Q and K have 16 channels and V has 48. Single-head attention runs on the 20×20 grid, then nearest-neighbor upsampling restores 80×80 before the output projection. |
-| C4 | 40×40×384 | One single-head block attends over all 1,600 positions using 96 channels, with 16-channel Q and K. The other 288 channels rejoin the attended values before a full-width 1×1 projection. |
-| C5 | 20×20×768 | Two full-width, single-head blocks use 768-channel Q/K/V over 400 positions. They replace v1’s projected six-head context stack. |
+| BEAR stage at 640 | Paper width → BEAR width | Repeated unit | Count |
+|---|---|---|---:|
+| C2 · 160×160 | 192 → 96 | Convolution mixer block | 4 |
+| C3 · 80×80 | 512 → 256 | Convolution mixer block followed by sparse-attention block | 7 pairs |
+| C4 · 40×40 | 768 → 384 | Channel-partitioned single-head attention block | 10 |
+| C5 · 20×20 | 1536 → 768 | Full-width single-head attention block | 2 |
 
-Each block adds the spatial mixer and then the channel MLP as separate pre-normalized residual branches. We use channel LayerNorm, a 2× GELU MLP, and BEAR-specific widths and repeat counts. For C3, Fig. 1b labels the projection stride 4 but annotates the sequence length as N/4. This implementation follows the convolution label, which produces N/16 locations on a 2D map. [UltraViT paper, §3 and Fig. 1](https://arxiv.org/html/2607.23373v1)
+Each C3 pair has two pre-normalized residual blocks, each with its own channel MLP. The local mixer runs 1×1 → 5×5 depthwise → 1×1 convolutions on the full map. The sparse mixer takes the result and applies a learned 1×1 stride-4 Q/K/V projection. One head uses Q/K width 16 and value width 64 over 400 coarse positions. Nearest-neighbor upsampling and a 1×1 output projection return an update to the 80×80 grid before the next pair. Figure 1b labels the sampling convolution stride 4 but annotates N/4 tokens. The implementation follows the explicit stride, giving N/16 spatial positions. At C4, 96 channels attend and 288 bypass before concatenation and projection.
 
-The repository profiler measures 211.430 GFLOPs at 640 and 80.506M full-model parameters. The initialization command transfers the released S weights for the shared layers and initializes the four replacement/additional blocks afresh. COCO AP and GPU latency/throughput for this variant are unmeasured.
+BEAR uses a stride-4 stem, per-position channel LayerNorm, and 2× GELU MLPs. The init command transfers the released v1 S neck, decoder, C2 detail bridge and matching P4/P5 projections. The UltraViT stages and resized P3 projection start fresh. At 640, the repository profiler measures **170.388 GFLOPs and 43.914M full-model parameters**. Fine-tuned COCO AP and GPU timings are pending.
 
 ```bash
 python tools/init_s_pyramid.py bear-s-coco-mixed.pt bear-s-pyramid-init.pt

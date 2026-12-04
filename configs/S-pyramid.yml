@@ -1,5 +1,10 @@
 __include__: [S.yml]
 output_dir: ./runs/coco640_S_pyramid
 
-DeepStageHybrid:
-  pyramid_attention: true
+DEIM:
+  backbone: ScaledUltraViT
+
+ScaledUltraViT:
+  widths: [96, 256, 384, 768]
+  repeats: [4, 7, 10, 2]
+  hidden_dim: 256
