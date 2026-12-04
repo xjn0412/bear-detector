@@ -84,15 +84,3 @@ def mixer_stage(channels, repeats, mixer_types):
         UltraViTBlock(channels, mixer_type(channels))
         for _ in range(repeats) for mixer_type in mixer_types
     ])
-
-
-class StageDownsample(nn.Sequential):
-    """Pointwise, stride-2 depthwise, pointwise, then squeeze-and-excitation."""
-    def __init__(self, in_channels, out_channels):
-        from timm.layers import SqueezeExcite
-        super().__init__(
-            nn.Conv2d(in_channels, in_channels, 1),
-            nn.Conv2d(in_channels, in_channels, 3, stride=2, padding=1, groups=in_channels),
-            nn.Conv2d(in_channels, out_channels, 1),
-            SqueezeExcite(out_channels, rd_ratio=0.25),
-        )

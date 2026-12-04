@@ -22,8 +22,6 @@ def main():
     torch.set_num_threads(4)
     torch.manual_seed(42)
     cfg = config(a.config)
-    if cfg.yaml_cfg['DEIM']['backbone'] == 'ScaledUltraViT' and not a.random_init:
-        p.error('ScaledUltraViT starts from random initialization. Use tools/init_s_pyramid.py to transfer the released detector neck and decoder.')
     cfg.yaml_cfg['DeepStageHybrid']['weights_path'] = a.backbone_weights or ''
     model = cfg.model
     if a.pretrained:

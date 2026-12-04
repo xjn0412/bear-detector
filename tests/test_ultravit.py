@@ -35,22 +35,30 @@ class Mixers(unittest.TestCase):
         sys.path.insert(0, str(root / "tools"))
         from common import config
         backbone = config(root / "configs/S-pyramid.yml").model.backbone.eval()
-        self.assertEqual([[type(b.mixer) for b in stage] for stage in backbone.stages], [
-            [ConvMixer] * 4, [ConvMixer, SparseMixer] * 7,
-            [ChannelPartitionedMixer] * 10, [FullAttentionMixer] * 2,
-        ])
-        shapes = []
-        for stage in backbone.stages:
-            stage.register_forward_hook(lambda _, args, out: shapes.append(tuple(out.shape[1:])))
+        self.assertEqual([len(stage.blocks) for stage in backbone.body.stages], [3, 3, 27, 3])
+        self.assertIsInstance(backbone.context, torch.nn.Identity)
+        baseline = config(root / "configs/S.yml")
+        self.assertNotIn("post_stage_repeats", baseline.yaml_cfg["DeepStageHybrid"])
+        repeats = [2, 3, 5, 1]
+        expected = [(ConvMixer,), (ConvMixer, SparseMixer), (ChannelPartitionedMixer,), (FullAttentionMixer,)]
+        self.assertEqual([[type(b.mixer) for b in stage] for stage in backbone.post_stage],
+                         [list(mixers) * count for mixers, count in zip(expected, repeats)])
+        refined, inputs = [], []
+        for stage, post in zip(backbone.body.stages, backbone.post_stage):
+            stage.register_forward_pre_hook(lambda _, args: inputs.append(args[0]))
+            post.register_forward_hook(lambda _, args, out: refined.append(out))
         with torch.inference_mode():
             outputs = backbone(torch.zeros(1, 3, 640, 640))
-        self.assertEqual(shapes, [(96, 160, 160), (256, 80, 80), (384, 40, 40), (768, 20, 20)])
+        for i in range(3):
+            self.assertIs(inputs[i + 1], refined[i])
+        self.assertEqual([tuple(x.shape[1:]) for x in refined],
+                         [(96, 160, 160), (192, 80, 80), (384, 40, 40), (768, 20, 20)])
         self.assertEqual([tuple(x.shape[1:]) for x in outputs], [(256, 80, 80), (256, 40, 40), (256, 20, 20)])
 
     def test_sparse(self):
-        x = torch.randn(2, 256, 80, 80)
-        m = SparseMixer(256)
-        q, k, v = m.qkv(x).split((16, 16, 64), dim=1)
+        x = torch.randn(2, 192, 80, 80)
+        m = SparseMixer(192)
+        q, k, v = m.qkv(x).split((16, 16, 48), dim=1)
         self.assertEqual(q.shape, (2, 16, 20, 20))
         coarse = reference_attention(q, k, v)
         expected = m.project(coarse.repeat_interleave(4, 2).repeat_interleave(4, 3))

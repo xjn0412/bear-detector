@@ -47,15 +47,12 @@ def main():
     components = {name: sum(p.numel() for p in getattr(model, name).parameters())
                   for name in ['backbone', 'encoder', 'decoder']}
     backbone = model.backbone
-    if hasattr(backbone, 'body'):
-        components['pretrained_cnn'] = sum(p.numel() for p in backbone.body.parameters())
-        components['context'] = sum(p.numel() for p in backbone.context.parameters())
-        components['pyramid_projections'] = sum(p.numel() for p in backbone.projections.parameters())
-        components['detail'] = sum(p.numel() for p in backbone.detail.parameters()) + backbone.detail_scale.numel()
-    else:
-        for name, module in backbone.named_children():
-            components[name] = sum(p.numel() for p in module.parameters())
-        components["detail"] += backbone.detail_scale.numel()
+    components['pretrained_cnn'] = sum(p.numel() for p in backbone.body.parameters())
+    components['context'] = sum(p.numel() for p in backbone.context.parameters())
+    components['pyramid_projections'] = sum(p.numel() for p in backbone.projections.parameters())
+    components['detail'] = sum(p.numel() for p in backbone.detail.parameters()) + backbone.detail_scale.numel()
+    if backbone.post_stage is not None:
+        components['post_stage'] = sum(p.numel() for p in backbone.post_stage.parameters())
     state = model.state_dict()
     state_elements = Counter()
     state_bytes = Counter()
